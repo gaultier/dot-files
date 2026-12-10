@@ -2,6 +2,15 @@
 
 vim.g.mapleader = ' '
 
+local missing = vim.tbl_filter(function(tool) return vim.fn.executable(tool) == 0 end, {
+  'rg', 'git', 'jq',
+  'lua-language-server', 'typescript-language-server', 'clangd', 'gopls', 'rust-analyzer',
+  vim.fn.expand('~/my-code/dtrace-rs/target/debug/examples/cli'),
+})
+if #missing > 0 then
+  vim.notify('Not found in PATH: ' .. table.concat(missing, ', '), vim.log.levels.WARN)
+end
+
 vim.o.autocomplete = true
 vim.o.autowrite = true
 vim.o.background = 'light'
@@ -13,7 +22,7 @@ vim.o.findfunc = 'v:lua.FindFiles'
 vim.o.grepprg = 'rg --vimgrep'
 vim.o.ignorecase = true
 vim.o.laststatus = 3
-vim.o.matchpairs = vim.o.matchpairs .. ',<:>'
+vim.opt.matchpairs:append('<:>')
 vim.o.modeline = false
 vim.o.mouse = 'a'
 vim.o.number = true
@@ -47,6 +56,10 @@ vim.cmd.packadd('nvim.undotree')
 
 vim.filetype.add({ extension = { nasm = 'asm', dtrace = 'awk' } })
 
+local group = vim.api.nvim_create_augroup('User', {})
+local autocmd = function(event, opts) vim.api.nvim_create_autocmd(event, vim.tbl_extend('force', { group = group }, opts)) end
+local function err(msg) vim.notify(msg, vim.log.levels.ERROR) end
+
 ---------------------------------------------------------------- Find and grep
 
 -- `:find` matches fuzzily against every file `rg` lists, like a fuzzy finder.
@@ -57,11 +70,11 @@ function FindFiles(arg, _)
   end
   return arg == '' and files_cache or vim.fn.matchfuzzy(files_cache, arg)
 end
-vim.api.nvim_create_autocmd('CmdlineEnter', {
+autocmd('CmdlineEnter', {
   pattern = ':',
   callback = function() files_cache = nil end,
 })
-vim.api.nvim_create_autocmd('CmdlineChanged', {
+autocmd('CmdlineChanged', {
   pattern = ':',
   callback = function()
     if vim.fn.getcmdline():match('^%s*fin?d?%s') or vim.fn.getcmdline():match('^%s*b%a*%s') then
@@ -94,13 +107,12 @@ map('n', '[g', function() vim.diagnostic.jump({ count = -1 }) end)
 map('n', ']g', function() vim.diagnostic.jump({ count = 1 }) end)
 
 map('i', '<CR>', function()
-  if vim.fn.pumvisible() == 0 then return '<CR>' end
-  return vim.fn.complete_info({ 'selected' }).selected == -1 and '<C-n><C-y>' or '<C-y>'
+  return vim.fn.pumvisible() ~= 0 and vim.fn.complete_info({ 'selected' }).selected ~= -1 and '<C-y>' or '<CR>'
 end, { expr = true })
 map('i', '<Tab>', function() return vim.fn.pumvisible() ~= 0 and '<C-n>' or '<Tab>' end, { expr = true })
 map('i', '<S-Tab>', function() return vim.fn.pumvisible() ~= 0 and '<C-p>' or '<S-Tab>' end, { expr = true })
 
-vim.api.nvim_create_autocmd('FileType', {
+autocmd('FileType', {
   pattern = { 'c', 'd' },
   callback = function() vim.bo.commentstring = '// %s' end,
 })
@@ -110,6 +122,7 @@ vim.api.nvim_create_autocmd('FileType', {
 -- `crs` snake_case, `crm` MixedCase, `crc` camelCase, `cru` UPPER_CASE,
 -- `cr-` dash-case, `cr.` dot.case on the word under the cursor.
 local function coerce(kind)
+  if vim.fn.search([[\k]], 'cW', vim.fn.line('.')) == 0 then return end
   local words = {}
   local s = vim.fn.expand('<cword>'):gsub('(%l)(%u)', '%1_%2'):gsub('(%u)(%u%l)', '%1_%2')
   for w in s:gmatch('[^_%-%.]+') do table.insert(words, w:lower()) end
@@ -134,24 +147,41 @@ end
 vim.api.nvim_create_user_command('Rename', function(arg)
   local old = vim.fn.expand('%:p')
   vim.cmd.saveas(vim.fn.fnameescape(arg.args))
-  vim.fn.delete(old)
-  vim.cmd.bwipeout(vim.fn.fnameescape(old))
+  if old ~= '' then
+    vim.fn.delete(old)
+    vim.cmd.bwipeout(vim.fn.fnameescape(old))
+  end
 end, { nargs = 1, complete = 'file' })
 
 vim.api.nvim_create_user_command('Remove', function()
-  vim.fn.delete(vim.fn.expand('%:p'))
+  local file = vim.fn.expand('%:p')
+  if file ~= '' then vim.fn.delete(file) end
   vim.cmd('bdelete!')
 end, {})
 
+local function git(...)
+  local out = vim.fn.systemlist({ 'git', '-C', vim.fn.expand('%:p:h'), ... })
+  if vim.v.shell_error ~= 0 then return nil, table.concat(out, '\n') end
+  return vim.trim(table.concat(out, '\n'))
+end
+
 -- Annotate the current file with `git blame` in a scroll-bound split.
 vim.api.nvim_create_user_command('Blame', function()
-  local file, lnum = vim.fn.expand('%:p'), vim.fn.line('.')
-  local out = vim.fn.systemlist({ 'git', '-C', vim.fn.expand('%:p:h'), 'blame', '--date=short', '--', file })
-  if vim.v.shell_error ~= 0 then return vim.notify(table.concat(out, '\n'), vim.log.levels.ERROR) end
+  local file, lnum, src = vim.fn.expand('%:p'), vim.fn.line('.'), vim.api.nvim_get_current_win()
+  local out = vim.fn.systemlist({ 'git', '-C', vim.fn.expand('%:p:h'), 'blame', '--date=short', '--contents', '-', '--', file },
+    vim.list_extend(vim.api.nvim_buf_get_lines(0, 0, -1, false), { '' }))
+  if vim.v.shell_error ~= 0 then return err(table.concat(out, '\n')) end
   vim.wo.scrollbind, vim.wo.cursorbind = true, true
   vim.cmd('leftabove vnew')
-  vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.tbl_map(function(l) return l:match('^[^)]*%)') or l end, out))
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.tbl_map(function(l) return l:match('^.-%s%d+%)') or l end, out))
   vim.bo.buftype, vim.bo.bufhidden, vim.bo.modifiable = 'nofile', 'wipe', false
+  vim.api.nvim_create_autocmd('BufWipeout', {
+    buffer = 0,
+    once = true,
+    callback = function()
+      if vim.api.nvim_win_is_valid(src) then vim.wo[src].scrollbind, vim.wo[src].cursorbind = false, false end
+    end,
+  })
   vim.wo.scrollbind, vim.wo.cursorbind, vim.wo.wrap, vim.wo.number, vim.wo.relativenumber = true, true, false, false, false
   vim.cmd('vertical resize ' .. math.min(60, vim.fn.max(vim.fn.map(vim.fn.getline(1, '$'), 'strdisplaywidth(v:val)')) + 1))
   vim.cmd(tostring(lnum))
@@ -159,41 +189,55 @@ vim.api.nvim_create_user_command('Blame', function()
 end, {})
 
 -- Copy a git forge link to the current line or visual range, and open it.
+local function urlencode(str)
+  return (str:gsub('[^%w%-._~/]', function(c) return ('%%%02X'):format(c:byte()) end))
+end
 vim.api.nvim_create_user_command('GitWebUiUrlCopy', function(arg)
-  local function git(...)
-    return vim.trim(vim.fn.system({ 'git', '-C', vim.fn.expand('%:p:h'), ... }))
-  end
-  local path = git('ls-files', '--full-name', vim.fn.expand('%:p'))
-  local origin = git('remote', 'get-url', 'origin')
-  local commit = git('rev-parse', 'HEAD')
+  local path, origin, commit, e
+  path, e = git('-c', 'core.quotePath=false', 'ls-files', '--full-name', '--', vim.fn.expand('%:p'))
+  if not path then return err(e) end
+  if path == '' then return err('File is not tracked by git') end
+  origin, e = git('remote', 'get-url', 'origin')
+  if not origin then return err(e) end
+  commit = assert(git('rev-parse', 'HEAD'))
+  path = urlencode(path)
   local l1, l2 = arg.line1, arg.line2
 
+  local host, repo = origin:match('^[%w._-]+@([^:/]+):(.+)$')
+  if not host then host, repo = origin:match('^%a+://([^/]+)/(.+)$') end
+  if not host then return err('Unrecognized remote URL: ' .. origin) end
+  host = host:gsub('^.*@', ''):gsub(':%d+$', '')
+  repo = repo:gsub('/$', ''):gsub('%.git$', '')
+
   local url
-  local host, repo = origin:match('^git@([^:]+):(.+)$')
-  if not host then host, repo = origin:match('^https://([^/]+)/(.+)$') end
-  local az_host, az_org, az_dir, az_project = origin:match('^git@ssh%.([^:]+):v3/([^/]+)/([^/]+)/(.+)$')
-  if host and host:match('github') then
-    url = ('https://%s/%s/blob/%s/%s#L%d-L%d'):format(host, repo:gsub('%.git$', ''), commit, path, l1, l2)
-  elseif az_host then
+  local az_org, az_project, az_repo = repo:match('^v3/([^/]+)/([^/]+)/([^/]+)$')
+  if host == 'ssh.dev.azure.com' and az_org then
+    repo = ('%s/%s/_git/%s'):format(az_org, az_project, az_repo)
+    host = 'dev.azure.com'
+  end
+  if host == 'dev.azure.com' and repo:match('/_git/') then
     -- Azure DevOps treats the end line as exclusive.
-    url = ('https://%s/%s/%s/_git/%s?lineStartColumn=1&lineStyle=plain&_a=contents&version=GC%s&path=%s&line=%d&lineEnd=%d')
-      :format(az_host, az_org, az_dir, az_project, commit, path, l1, l2 + 1)
+    url = ('https://%s/%s?lineStartColumn=1&lineStyle=plain&_a=contents&version=GC%s&path=/%s&line=%d&lineEnd=%d')
+      :format(host, repo, commit, path, l1, l2 + 1)
+  elseif host:match('github') then
+    url = ('https://%s/%s/blob/%s/%s#L%d-L%d'):format(host, repo, commit, path, l1, l2)
   else
-    return vim.notify('Hosting provider not supported: ' .. origin, vim.log.levels.ERROR)
+    return err('Hosting provider not supported: ' .. origin)
   end
   vim.fn.setreg('+', url)
   vim.ui.open(url)
 end, { range = true })
-map({ 'n', 'v' }, '<leader>x', ':GitWebUiUrlCopy<CR>')
+map('n', '<leader>x', ':GitWebUiUrlCopy<CR>')
+map('x', '<leader>x', ':GitWebUiUrlCopy<CR>')
 
 -- Format a JSON snippet in place with `jq`.
 vim.api.nvim_create_user_command('JqFmt', function(arg)
   local input = vim.api.nvim_buf_get_lines(0, arg.line1 - 1, arg.line2, true)
   local output = vim.fn.systemlist('jq -M', input)
-  if vim.v.shell_error ~= 0 then return vim.notify(table.concat(output, '\n'), vim.log.levels.ERROR) end
+  if vim.v.shell_error ~= 0 then return err(table.concat(output, '\n')) end
   vim.api.nvim_buf_set_lines(0, arg.line1 - 1, arg.line2, true, output)
 end, { range = true })
-map({ 'n', 'v' }, '<leader>j', ':JqFmt<CR>')
+map({ 'n', 'x' }, '<leader>j', ':JqFmt<CR>')
 
 ---------------------------------------------------------------- LSP
 
@@ -264,11 +308,11 @@ vim.api.nvim_create_autocmd('LspAttach', {
     map('n', 'gD', vim.lsp.buf.declaration, opts)
     map('n', 'gd', vim.lsp.buf.definition, opts)
     map('n', 'gi', vim.lsp.buf.implementation, opts)
-    map({ 'n', 'v' }, '<leader>f', vim.lsp.buf.format, opts)
+    map({ 'n', 'x' }, '<leader>f', vim.lsp.buf.format, opts)
 
     if format_on_save[vim.bo[buf].filetype] and client:supports_method('textDocument/formatting') then
       vim.api.nvim_create_autocmd('BufWritePre', {
-        group = vim.api.nvim_create_augroup('UserLspFormat' .. buf, {}),
+        group = vim.api.nvim_create_augroup(('UserLspFormat_%d_%d'):format(buf, client.id), {}),
         buffer = buf,
         callback = function()
           if client.name == 'gopls' then organize_imports(client, buf) end
@@ -278,9 +322,18 @@ vim.api.nvim_create_autocmd('LspAttach', {
     end
 
     if client:supports_method('textDocument/documentHighlight') then
-      local group = vim.api.nvim_create_augroup('UserLspHighlight' .. buf, {})
-      vim.api.nvim_create_autocmd('CursorHold', { group = group, buffer = buf, callback = vim.lsp.buf.document_highlight })
-      vim.api.nvim_create_autocmd('CursorMoved', { group = group, buffer = buf, callback = vim.lsp.buf.clear_references })
+      local hl = vim.api.nvim_create_augroup(('UserLspHighlight_%d_%d'):format(buf, client.id), {})
+      vim.api.nvim_create_autocmd('CursorHold', { group = hl, buffer = buf, callback = vim.lsp.buf.document_highlight })
+      vim.api.nvim_create_autocmd('CursorMoved', { group = hl, buffer = buf, callback = vim.lsp.buf.clear_references })
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd('LspDetach', {
+  group = vim.api.nvim_create_augroup('UserLspDetach', {}),
+  callback = function(ev)
+    for _, name in ipairs({ 'UserLspFormat_%d_%d', 'UserLspHighlight_%d_%d' }) do
+      pcall(vim.api.nvim_del_augroup_by_name, name:format(ev.buf, ev.data.client_id))
     end
   end,
 })
